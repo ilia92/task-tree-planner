@@ -209,6 +209,19 @@ config.json  ← contains usernames + password/token hashes, never commit this
 
 Only `task_tree_planner.html` and files under `images/` (image types only) are served as static files. Data goes through the API. `config.json`, `data.json`, the server source, logs and the allowlist are never served directly.
 
+### Single sign-on (optional)
+
+Besides the password login, users can sign in through any OpenID Connect provider, such as [Pocket ID](https://pocket-id.org) for passkeys. Create a client there with the callback URL `https://<your address>/oidc/callback`, then:
+
+```bash
+python server.py --setup-sso                  # asks for the provider, callback URL, client ID and secret
+python server.py --link-sso ID --user USER    # let SSO account ID sign in as USER
+python server.py --unlink-sso ID
+python server.py --list-sso
+```
+
+An SSO account gets in only once its ID is linked to a user. Until then, signing in shows the ID to link. Matching usernames are not enough. API tokens and the password login keep working, and removing `oidc` from `config.json` turns SSO off.
+
 ---
 
 ## API
