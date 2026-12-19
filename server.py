@@ -16,13 +16,21 @@ Each token belongs to a user, like a password, and acts as that user:
     python server.py --remove-token NAME            # revoke a token
     python server.py --list-tokens                  # show tokens and their users
 
+Single sign-on (any OpenID Connect provider, e.g. Pocket ID), next to the password login:
+    python server.py --setup-sso                    # set the provider, client ID and secret
+    python server.py --link-sso ID --user USER      # let SSO account ID sign in as USER
+    python server.py --unlink-sso ID                # undo a link
+    python server.py --list-sso                     # show the settings and links
+
 Run:
     python server.py [port]           # default port: 8000
 """
 
+import base64
 import collections
 import datetime
 import hashlib
+import html
 import http.cookies
 import ipaddress
 import json
@@ -34,11 +42,12 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
-from urllib.parse import unquote, urlparse, parse_qs
+from urllib.parse import quote, unquote, urlencode, urlparse, parse_qs
 from urllib.request import urlopen, Request
 
 _MGMT_FLAGS        = {"--setup", "--add-user", "--remove-user", "--list-users", "--update-user",
-                      "--add-token", "--bind-token", "--remove-token", "--list-tokens"}
+                      "--add-token", "--bind-token", "--remove-token", "--list-tokens",
+                      "--setup-sso", "--link-sso", "--unlink-sso", "--list-sso"}
 BASE_DIR           = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE        = os.path.join(BASE_DIR, "config.json")
 IMAGES_DIR         = os.path.join(BASE_DIR, "images")
@@ -207,7 +216,11 @@ def remove_user():
     owned = [n for n, e in cfg.get("api_tokens", {}).items() if token_user(e) == username]
     for n in owned:
         del cfg["api_tokens"][n]
-    if owned:
+    links = cfg.get("oidc", {}).get("users", {})
+    linked = [sub for sub, user in links.items() if user == username]
+    for sub in linked:
+        del links[sub]
+    if owned or linked:
         save_config(cfg)
     print(f"✓ User '{username}' removed" + (f", with their API token(s): {', '.join(owned)}" if owned else "") + ".\n")
 
@@ -246,13 +259,13 @@ def get_session_username(token) -> str:
     return entry["username"] if entry else ""
 
 
-def get_session_token(headers):
+def get_session_token(headers, name=COOKIE_NAME):
     raw = headers.get("Cookie", "")
     if not raw:
         return None
     c = http.cookies.SimpleCookie()
     c.load(raw)
-    m = c.get(COOKIE_NAME)
+    m = c.get(name)
     return m.value if m else None
 
 
@@ -340,6 +353,163 @@ def check_bearer(headers):
         if user and user in users and secrets.compare_digest(str(entry.get("hash", "")), digest):
             return Actor(user, name)
     return None
+
+
+# ── Single sign-on (OpenID Connect) ───────────────────────────────────────────
+# Optional, next to the password login. Authorization code flow with PKCE; config.json:
+#   "oidc": {"issuer": "https://id.example.com", "client_id": "...", "client_secret": "...",
+#            "redirect_uri": "https://ttp.example.com/oidc/callback", "users": {"<sub>": "ilia"}}
+# An SSO account gets in only if its ID ("sub") is linked to a local user. The ID never changes,
+# unlike the username or e-mail, which people may be able to edit at the provider.
+
+OIDC_COOKIE      = COOKIE_NAME + "_sso"
+OIDC_PENDING_TTL = 600
+_oidc_pending: dict   = {}    # state → {"expires", "nonce", "verifier"}
+_oidc_discovery: dict = {}    # issuer → (expires, document)
+
+
+class OidcError(Exception):
+    """Sign-in failed. The message is shown to the user, so it must not contain secrets."""
+
+
+def get_oidc():
+    """The SSO settings, or None if SSO is not configured."""
+    cfg = load_config().get("oidc") or {}
+    return cfg if all(cfg.get(k) for k in ("issuer", "client_id", "redirect_uri")) else None
+
+
+def _is_safe_url(url: str) -> bool:
+    u = urlparse(url)
+    return u.scheme == "https" or (u.scheme == "http" and u.hostname in ("localhost", "127.0.0.1"))
+
+
+def oidc_discover(issuer: str) -> dict:
+    expires, doc = _oidc_discovery.get(issuer, (0, None))
+    if time.time() < expires:
+        return doc
+    doc = fetch_url(issuer.rstrip("/") + "/.well-known/openid-configuration")
+    if doc.get("issuer") != issuer:
+        raise OidcError("The login server reports a different address than the configured one.")
+    if not all(_is_safe_url(doc.get(k, "")) for k in ("authorization_endpoint", "token_endpoint")):
+        raise OidcError("The login server's addresses are not HTTPS.")
+    _oidc_discovery[issuer] = (time.time() + 3600, doc)
+    return doc
+
+
+def oidc_start(cfg: dict):
+    """(state, URL to send the browser to) for a new sign-in."""
+    doc = oidc_discover(cfg["issuer"])
+    now = time.time()
+    for key in [k for k, v in list(_oidc_pending.items()) if v["expires"] < now]:
+        _oidc_pending.pop(key, None)
+    if len(_oidc_pending) >= 1000:
+        raise OidcError("Too many sign-ins in progress. Try again in a few minutes.")
+    state, nonce, verifier = (secrets.token_urlsafe(32) for _ in range(3))
+    _oidc_pending[state] = {"expires": now + OIDC_PENDING_TTL, "nonce": nonce, "verifier": verifier}
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    return state, doc["authorization_endpoint"] + "?" + urlencode({
+        "response_type": "code", "client_id": cfg["client_id"], "redirect_uri": cfg["redirect_uri"],
+        "scope": "openid profile", "state": state, "nonce": nonce,
+        "code_challenge": challenge, "code_challenge_method": "S256"})
+
+
+def oidc_finish(cfg: dict, params: dict, cookie_state) -> dict:
+    """Check the provider's reply, trade the code for an ID token and return its claims."""
+    state = params.get("state", "")
+    # The cookie ties the reply to the browser that started, so nobody can be signed in by a forged link.
+    if not state or not cookie_state or not secrets.compare_digest(state.encode(), cookie_state.encode()):
+        raise OidcError("This sign-in was not started in this browser, or it expired.")
+    pending = _oidc_pending.pop(state, None)    # single use
+    if not pending or pending["expires"] < time.time():
+        raise OidcError("This sign-in expired.")
+    if params.get("iss", cfg["issuer"]) != cfg["issuer"]:
+        raise OidcError("The reply came from an unexpected login server.")
+    if params.get("error") or not params.get("code"):
+        raise OidcError("The login server did not approve the sign-in.")
+
+    form = {"grant_type": "authorization_code", "code": params["code"], "redirect_uri": cfg["redirect_uri"],
+            "client_id": cfg["client_id"], "code_verifier": pending["verifier"]}
+    headers = {"User-Agent": "TaskTreePlanner/1.0", "Accept": "application/json"}
+    if cfg.get("client_secret"):
+        pair = quote(cfg["client_id"], safe="") + ":" + quote(cfg["client_secret"], safe="")
+        headers["Authorization"] = "Basic " + base64.b64encode(pair.encode()).decode()
+    req = Request(oidc_discover(cfg["issuer"])["token_endpoint"], data=urlencode(form).encode(), headers=headers)
+    with urlopen(req, timeout=10) as r:
+        id_token = json.loads(r.read().decode())["id_token"]
+
+    # The token comes straight from the provider over TLS, so its signature need not be checked
+    # (OpenID Connect Core 3.1.3.7, point 6). Its contents must be.
+    payload = id_token.split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    aud = claims.get("aud")
+    aud = aud if isinstance(aud, list) else [aud]
+    if (claims.get("iss") != cfg["issuer"] or cfg["client_id"] not in aud
+            or (len(aud) > 1 and claims.get("azp") != cfg["client_id"])
+            or claims.get("exp", 0) < time.time() - 60
+            or not secrets.compare_digest(str(claims.get("nonce", "")).encode(), pending["nonce"].encode())
+            or not claims.get("sub")):
+        raise OidcError("The login server's reply is not valid.")
+    return claims
+
+
+def oidc_user(cfg: dict, sub: str):
+    """The local user an SSO account is linked to, or None."""
+    user = cfg.get("users", {}).get(sub)
+    return user if user and user in get_users() else None
+
+
+def setup_sso():
+    """Set the provider interactively; existing links are kept."""
+    import getpass
+    cfg = load_config()
+    old = cfg.get("oidc", {})
+    print("\n── Task Tree Planner — Single sign-on ─────────────────")
+
+    def ask(label, key):
+        current = old.get(key, "")
+        return input(f"{label}{f' [{current}]' if current else ''}: ").strip() or current
+
+    issuer = ask("Login server (https://id.example.com)", "issuer").rstrip("/")
+    redirect_uri = ask("Callback URL (https://<this app>/oidc/callback)", "redirect_uri")
+    client_id = ask("Client ID", "client_id")
+    secret = getpass.getpass("Client secret (hidden; Enter keeps the current one): ").strip() \
+        or old.get("client_secret", "")
+    if not client_id or not _is_safe_url(issuer) or not _is_safe_url(redirect_uri):
+        raise SystemExit("Nothing saved: a client ID and https:// addresses are required.")
+    cfg["oidc"] = {"issuer": issuer, "client_id": client_id, "client_secret": secret,
+                   "redirect_uri": redirect_uri, "users": old.get("users", {})}
+    save_config(cfg)
+    os.chmod(CONFIG_FILE, 0o600)    # it now holds a usable secret, not only hashes
+    print("✓ Single sign-on saved. No restart needed.\n")
+
+
+def link_sso(sub: str, user: str):
+    user = _require_user(user)
+    cfg = load_config()
+    if not cfg.get("oidc"):
+        raise SystemExit("Single sign-on is not set up — run --setup-sso first.")
+    cfg["oidc"].setdefault("users", {})[sub] = user
+    save_config(cfg)
+    print(f"✓ SSO account '{sub}' now signs in as '{user}'.")
+
+
+def unlink_sso(sub: str):
+    cfg = load_config()
+    if sub not in cfg.get("oidc", {}).get("users", {}):
+        raise SystemExit(f"SSO account '{sub}' is not linked.")
+    del cfg["oidc"]["users"][sub]
+    save_config(cfg)
+    print(f"✓ SSO account '{sub}' unlinked. Open sessions last until they expire or the server restarts.")
+
+
+def list_sso():
+    cfg = load_config().get("oidc")
+    if not cfg:
+        print("Single sign-on is not set up."); return
+    print(f"  Login server : {cfg.get('issuer')}\n  Client ID    : {cfg.get('client_id')}\n"
+          f"  Callback URL : {cfg.get('redirect_uri')}")
+    for sub, user in sorted(cfg.get("users", {}).items(), key=lambda kv: kv[1]):
+        print(f"  • {sub} → {user}")
 
 
 # ── Data store ────────────────────────────────────────────────────────────────
@@ -1058,6 +1228,7 @@ LOGIN_HTML = """<!DOCTYPE html>
     </div>
     <div class="error" id="err">Incorrect username or password.</div>
     <button onclick="login()">Sign in</button>
+    <!--SSO-->
   </div>
   <script>
     async function login() {
@@ -1082,6 +1253,16 @@ LOGIN_HTML = """<!DOCTYPE html>
   </script>
 </body>
 </html>"""
+
+SSO_BUTTON = """<button style="margin-top:12px;background:none;color:inherit;box-shadow:inset 0 0 0 1px #8b5cf6"
+            onclick="location.href='/oidc/login'">Sign in with passkey</button>"""
+
+SSO_ERROR_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign-in failed</title><style>:root{color-scheme:light dark}
+body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:15vh auto;padding:0 1.25rem}
+code{overflow-wrap:anywhere}</style></head>
+<body><h1>Sign-in failed</h1><p>%s</p><p><a href="/login">Back to sign in</a></p></body></html>"""
 
 _weather_cache = {}
 CACHE_TTL = 3600
@@ -1232,7 +1413,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _serve_login(self):
-        self._send(200, LOGIN_HTML.encode(), "text/html; charset=utf-8")
+        page = LOGIN_HTML.replace("<!--SSO-->", SSO_BUTTON if get_oidc() else "")
+        self._send(200, page.encode(), "text/html; charset=utf-8")
 
     def _send(self, status, body: bytes, content_type, extra_headers=()):
         self.send_response(status)
@@ -1267,6 +1449,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/login":
             self._serve_login(); return
+        if path in ("/oidc/login", "/oidc/callback"):
+            self._sso(path, parse_qs(parsed.query)); return
         if not self._authed():
             if path.startswith("/api/"):
                 self._json(401, {"ok": False, "error": "Unauthorized"})
@@ -1337,6 +1521,51 @@ class Handler(BaseHTTPRequestHandler):
 
     # ── Login ────────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _cookie(name, value, max_age, path="/", samesite="Strict", secure=False) -> str:
+        cookie = http.cookies.SimpleCookie()
+        cookie[name] = value
+        cookie[name]["httponly"] = True
+        cookie[name]["samesite"] = samesite
+        cookie[name]["max-age"]  = max_age
+        cookie[name]["path"]     = path
+        if secure:
+            cookie[name]["secure"] = True
+        return cookie[name].OutputString()
+
+    def _redirect(self, location, cookies=()):
+        self._send(302, b"", "text/plain", [("Location", location), ("Cache-Control", "no-store"),
+                                            *(("Set-Cookie", c) for c in cookies)])
+
+    def _sso(self, path, qs):
+        cfg = get_oidc()
+        if not cfg:
+            self.send_error(404); return
+        secure = cfg["redirect_uri"].startswith("https://")
+
+        def state_cookie(value, max_age):    # Lax: it must survive the way back from the login server
+            return self._cookie(OIDC_COOKIE, value, max_age, "/oidc/", "Lax", secure)
+
+        try:
+            if path == "/oidc/login":
+                state, url = oidc_start(cfg)
+                self._redirect(url, [state_cookie(state, OIDC_PENDING_TTL)]); return
+            claims = oidc_finish(cfg, {k: v[0] for k, v in qs.items()},
+                                 get_session_token(self.headers, OIDC_COOKIE))
+            user = oidc_user(cfg, claims["sub"])
+            if not user:
+                print(f"  [auth] SSO account {claims['sub']!r} is not linked to a user")
+                raise OidcError("Your account is not linked to a user here. "
+                                f"Give the administrator this ID: <code>{html.escape(claims['sub'])}</code>")
+        except Exception as e:
+            print(f"  [auth] SSO sign-in failed: {e!r}")
+            message = str(e) if isinstance(e, OidcError) else "The login server could not be reached."
+            self._send(403, (SSO_ERROR_HTML % message).encode(), "text/html; charset=utf-8",
+                       [("Cache-Control", "no-store"), ("Set-Cookie", state_cookie("", 0))]); return
+        print(f"  [auth] SSO login successful: '{user}'")
+        self._redirect("/", [self._cookie(COOKIE_NAME, create_session(user), SESSION_TTL, secure=secure),
+                             state_cookie("", 0)])
+
     def _login(self, body):
         try:
             payload  = json.loads(body)
@@ -1347,14 +1576,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if check_credentials(username, pw):
             token  = create_session(username.strip().lower())
-            cookie = http.cookies.SimpleCookie()
-            cookie[COOKIE_NAME] = token
-            cookie[COOKIE_NAME]["httponly"] = True
-            cookie[COOKIE_NAME]["samesite"] = "Strict"
-            cookie[COOKIE_NAME]["max-age"]  = SESSION_TTL
-            cookie[COOKIE_NAME]["path"]     = "/"
             self._send(200, b'{"ok":true}', "application/json",
-                       [("Set-Cookie", cookie[COOKIE_NAME].OutputString())])
+                       [("Set-Cookie", self._cookie(COOKIE_NAME, token, SESSION_TTL))])
             print(f"  [auth] Login successful: '{username}' from {self.address_string()}")
         else:
             print(f"  [auth] Failed login for '{username}' from {self.address_string()}")
@@ -1546,11 +1769,25 @@ if __name__ == "__main__":
         i = args.index(flag)
         return args[i + 1] if i + 1 < len(args) and not args[i + 1].startswith("--") else ""
 
-    for flag, fn in (("--add-token", add_api_token), ("--bind-token", bind_api_token)):
+    if "--setup-sso" in args:
+        setup_sso()
+        sys.exit(0)
+
+    if "--list-sso" in args:
+        list_sso()
+        sys.exit(0)
+
+    if "--unlink-sso" in args:
+        if not _arg_after("--unlink-sso"):
+            print("Usage: python server.py --unlink-sso ID"); sys.exit(1)
+        unlink_sso(_arg_after("--unlink-sso"))
+        sys.exit(0)
+
+    for flag, fn in (("--add-token", add_api_token), ("--bind-token", bind_api_token), ("--link-sso", link_sso)):
         if flag in args:
             name, user = _arg_after(flag), (_arg_after("--user") if "--user" in args else "")
             if not name or not user:
-                print(f"Usage: python server.py {flag} NAME --user USER"); sys.exit(1)
+                print(f"Usage: python server.py {flag} {'ID' if fn is link_sso else 'NAME'} --user USER"); sys.exit(1)
             fn(name, user)
             sys.exit(0)
 
